@@ -1416,10 +1416,14 @@ def list_tasks(
     return [Task.from_row(r) for r in rows]
 
 
-def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) -> bool:
+def assign_task(
+    conn: sqlite3.Connection, task_id: str, profile: Optional[str],
+    *, preconditions: Optional[Any] = None,
+) -> bool:
     """Assign/reassign; raises RuntimeError while the task is running under a claim."""
     profile = _canonical_assignee(profile)
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         row = conn.execute(
             "SELECT status, claim_lock, assignee FROM tasks WHERE id = ?", (task_id,)
         ).fetchone()
@@ -1450,6 +1454,7 @@ def assign_task(conn: sqlite3.Connection, task_id: str, profile: Optional[str]) 
 
 def set_model_override(
     conn: sqlite3.Connection, task_id: str, model: Optional[str], provider: Optional[str] = None,
+    *, preconditions: Optional[Any] = None,
 ) -> bool:
     """Set (empty ``model`` clears BOTH) the per-task model/provider override.
     Allowed while ``running``: it applies on the NEXT dispatch, which is the
@@ -1460,16 +1465,18 @@ def set_model_override(
         "UPDATE tasks SET model_override = ?, provider_override = ? WHERE id = ?", (model, provider),
         "model_override_set", {"model": model, "provider": provider},
         ("model_override", "provider_override"), archived_msg="cannot set model override",
+        preconditions=preconditions,
     )
 
 
 def _set_task_override(
     conn: sqlite3.Connection, task_id: str, sql: str, params: tuple, event_kind: str, payload: dict,
-    changed_fields: tuple[str, ...], *, archived_msg: str,
+    changed_fields: tuple[str, ...], *, archived_msg: str, preconditions: Optional[Any] = None,
 ) -> bool:
     """Per-task override write: refuse archived tasks, record ``event_kind``,
     then fire the task-updated observer AFTER commit (RFC #58548)."""
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         status = _task_status(conn, task_id)
         if status is None:
             return False
@@ -1481,7 +1488,10 @@ def _set_task_override(
     return True
 
 
-def set_reasoning_effort(conn: sqlite3.Connection, task_id: str, effort: Optional[str]) -> bool:
+def set_reasoning_effort(
+    conn: sqlite3.Connection, task_id: str, effort: Optional[str],
+    *, preconditions: Optional[Any] = None,
+) -> bool:
     """Set (empty clears; ``"none"`` pins thinking OFF) the per-task reasoning
     effort. Independent of the model override so clearing one never resets the
     other; applies on the NEXT dispatch, so settable while running."""
@@ -1490,6 +1500,7 @@ def set_reasoning_effort(conn: sqlite3.Connection, task_id: str, effort: Optiona
         conn, task_id, "UPDATE tasks SET reasoning_effort = ? WHERE id = ?", (effort,),
         "reasoning_effort_set", {"reasoning_effort": effort},
         ("reasoning_effort",), archived_msg="cannot set reasoning effort",
+        preconditions=preconditions,
     )
 
 
@@ -1501,6 +1512,7 @@ def link_tasks(
     child_id: str,
     *,
     expected_child_run_id: Optional[int] = None,
+    preconditions: Optional[Any] = None,
 ) -> bool:
     """Link ``parent_id -> child_id``. Returns True when the link gated a
     ``ready`` child back to ``todo`` (the new parent is not yet terminal), so
@@ -1515,6 +1527,7 @@ def link_tasks(
         raise ValueError("a task cannot depend on itself")
     gated = False
     with write_txn(conn):
+        _check_pre(conn, child_id, preconditions)
         missing = _missing_task_ids(conn, [parent_id, child_id])
         if missing:
             raise ValueError(f"unknown task(s): {', '.join(missing)}")
@@ -1572,8 +1585,12 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
     return False
 
 
-def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
+def unlink_tasks(
+    conn: sqlite3.Connection, parent_id: str, child_id: str,
+    *, preconditions: Optional[Any] = None,
+) -> bool:
     with write_txn(conn):
+        _check_pre(conn, child_id, preconditions)
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (parent_id, child_id),
         )
@@ -1632,7 +1649,10 @@ def task_graph_context(conn: sqlite3.Connection, task_id: str) -> dict:
 
 # --- Comments & events ---
 
-def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) -> int:
+def add_comment(
+    conn: sqlite3.Connection, task_id: str, author: str, body: str,
+    *, preconditions: Optional[Any] = None,
+) -> int:
     if not body or not body.strip():
         raise ValueError("comment body is required")
     if not author or not author.strip():
@@ -1641,6 +1661,7 @@ def add_comment(conn: sqlite3.Connection, task_id: str, author: str, body: str) 
     # ``allow_nested=True``: graph builders (kanban_swarm blackboard seeding)
     # compose comment writes under one outer commit.
     with write_txn(conn, allow_nested=True):
+        _check_pre(conn, task_id, preconditions)
         _require_task(conn, task_id)
         cur = conn.execute(
             "INSERT INTO task_comments (task_id, author, body, created_at) "
@@ -1711,6 +1732,7 @@ def store_attachment_bytes(
     conn: sqlite3.Connection, task_id: str, filename: str, data: bytes, *,
     content_type: Optional[str] = None, uploaded_by: Optional[str] = None,
     board: Optional[str] = None, max_bytes: Optional[int] = None,
+    preconditions: Optional[Any] = None,
 ) -> int:
     """Single attachment write path (dashboard, tools, CLI): size cap, safe
     basename, collision-free blob under :func:`task_attachments_dir`, then the
@@ -1729,6 +1751,7 @@ def store_attachment_bytes(
         return add_attachment(
             conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
             content_type=content_type, size=len(data), uploaded_by=uploaded_by,
+            preconditions=preconditions,
         )
     except Exception:
         # Don't leave an orphan blob if the metadata insert fails (most
@@ -1741,6 +1764,7 @@ def store_attachment_bytes(
 def add_attachment(
     conn: sqlite3.Connection, task_id: str, *, filename: str, stored_path: str,
     content_type: Optional[str] = None, size: int = 0, uploaded_by: Optional[str] = None,
+    preconditions: Optional[Any] = None,
 ) -> int:
     """Record the metadata row (+ ``attached`` event) for a blob the caller already wrote."""
     if not filename or not filename.strip():
@@ -1749,6 +1773,7 @@ def add_attachment(
         raise ValueError("attachment stored_path is required")
     now = int(time.time())
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         _require_task(conn, task_id)
         cur = conn.execute(
             "INSERT INTO task_attachments "
@@ -1772,12 +1797,22 @@ def get_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Att
     return None if r is None else Attachment.from_row(r)
 
 
-def delete_attachment(conn: sqlite3.Connection, attachment_id: int) -> Optional[Attachment]:
+def delete_attachment(
+    conn: sqlite3.Connection, attachment_id: int,
+    *, preconditions: Optional[Any] = None,
+) -> Optional[Attachment]:
     """Delete the row (source of truth) and best-effort its blob; None when no row matched."""
     with write_txn(conn):
         att = get_attachment(conn, attachment_id)
         if att is None:
+            if preconditions is not None:
+                from hermes_cli.kanban_preconditions import PreconditionError
+                raise PreconditionError(
+                    "not_found", f"attachment {attachment_id} not found",
+                    task_id=str(attachment_id),
+                )
             return None
+        _check_pre(conn, att.task_id, preconditions)
         conn.execute("DELETE FROM task_attachments WHERE id = ?", (attachment_id,))
         has_remaining_blob_reference = conn.execute(
             "SELECT 1 FROM task_attachments WHERE stored_path = ? LIMIT 1",
@@ -1872,6 +1907,27 @@ def _task_status(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Current ``tasks.status`` for ``task_id``, or ``None`` when no such row."""
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     return row["status"] if row else None
+
+
+def _check_pre(conn: sqlite3.Connection, task_id: str, preconditions: Optional[Any]) -> None:
+    """Enforce ``OperatorPreconditions`` inside ``write_txn``."""
+    if preconditions is None:
+        return
+    from hermes_cli.kanban_preconditions import check_preconditions
+    check_preconditions(conn, task_id, preconditions)
+
+
+def _append_optional_comment(
+    conn: sqlite3.Connection,
+    task_id: str,
+    comment_author: Optional[str],
+    comment_body: Optional[str],
+) -> Optional[int]:
+    """Insert a comment inside an active ``write_txn`` when ``comment_body`` is non-blank."""
+    if comment_body is None or not str(comment_body).strip():
+        return None
+    author = (comment_author or "human").strip() or "human"
+    return add_comment(conn, task_id, author, str(comment_body).strip())
 
 
 def _current_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
@@ -2441,9 +2497,46 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
 
 def reclaim_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None, signal_fn=None,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
 ) -> bool:
     """Operator reclaim regardless of TTL: release the claim, restore the source
     phase, reset the failure counter. False when not running."""
+    if preconditions is not None:
+        with write_txn(conn):
+            _check_pre(conn, task_id, preconditions)
+            row = conn.execute(
+                "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row or (row["status"] != "running" and row["claim_lock"] is None):
+                return False
+            prev_lock = row["claim_lock"]
+            prev_pid = row["worker_pid"]
+            prev_started = row["worker_started_at"]
+            retry_status = _retry_status_for_run(conn, task_id)
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                "consecutive_failures = 0, last_failure_error = NULL "
+                "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
+                "AND claim_lock IS ?",
+                (retry_status, task_id, prev_lock),
+            )
+            if cur.rowcount != 1:
+                return False
+            _record_reclaim(
+                conn, task_id, {"status": "deferred_post_commit", "pid": prev_pid},
+                error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
+                payload={"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status},
+            )
+            _append_optional_comment(conn, task_id, comment_author, comment_body)
+        termination = _terminate_reclaimed_worker(
+            prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started,
+        )
+        with write_txn(conn):
+            _append_event(conn, task_id, "reclaim_worker_termination", termination)
+        return True
     row = conn.execute(
         "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -2470,6 +2563,7 @@ def reclaim_task(
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload={"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status},
         )
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
     # Operator intervention = fresh retry budget (own txn, runs after commit).
     _clear_failure_counter(conn, task_id)
     return True
@@ -2477,13 +2571,69 @@ def reclaim_task(
 
 def reassign_task(
     conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, reclaim_first: bool = False,
-    reason: Optional[str] = None,
+    reason: Optional[str] = None, signal_fn=None, preconditions: Optional[Any] = None,
+    comment_author: Optional[str] = None, comment_body: Optional[str] = None,
 ) -> bool:
     """Reassign (None unassigns); a running task is refused unless
     ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
+    if preconditions is not None:
+        canonical = _canonical_assignee(profile)
+        was_running_claim = False
+        prev_pid = prev_lock = prev_started = None
+        with write_txn(conn):
+            _check_pre(conn, task_id, preconditions)
+            row = conn.execute(
+                "SELECT status, claim_lock, worker_pid, worker_started_at, assignee FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if not row:
+                return False
+            if row["claim_lock"] is not None and row["status"] == "running":
+                if not reclaim_first:
+                    return False
+                was_running_claim = True
+                prev_pid = row["worker_pid"]
+                prev_lock = row["claim_lock"]
+                prev_started = row["worker_started_at"]
+                retry_status = _retry_status_for_run(conn, task_id)
+                cur = conn.execute(
+                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+                    "assignee = ?, consecutive_failures = 0, last_failure_error = NULL "
+                    "WHERE id = ? AND status = 'running' AND claim_lock IS ?",
+                    (retry_status, canonical, task_id, prev_lock),
+                )
+                if cur.rowcount != 1:
+                    return False
+                _record_reclaim(
+                    conn, task_id, {"status": "deferred_post_commit", "pid": prev_pid},
+                    error=f"manual_reclaim: {reason or 'reassign'}",
+                    payload={"manual": True, "reason": reason or "reassign", "prev_lock": prev_lock, "retry_status": retry_status},
+                )
+            else:
+                if row["assignee"] != canonical:
+                    conn.execute(
+                        "UPDATE tasks SET assignee = ?, consecutive_failures = 0, "
+                        "last_failure_error = NULL WHERE id = ?",
+                        (canonical, task_id),
+                    )
+                else:
+                    conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (canonical, task_id))
+            _append_event(
+                conn, task_id, "assigned", {"assignee": canonical, "from": row["assignee"]},
+            )
+            _append_optional_comment(conn, task_id, comment_author, comment_body)
+        if was_running_claim:
+            termination = _terminate_reclaimed_worker(
+                prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started,
+            )
+            with write_txn(conn):
+                _append_event(conn, task_id, "reclaim_worker_termination", termination)
+        notify_task_updated(conn, task_id, ("assignee",))
+        return True
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
-        reclaim_task(conn, task_id, reason=reason or "reassign")
+        reclaim_task(conn, task_id, reason=reason or "reassign", signal_fn=signal_fn)
     # assign_task handles its own txn + the still-running guard.
     try:
         return assign_task(conn, task_id, profile)
@@ -2609,6 +2759,8 @@ def complete_task(
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2628,6 +2780,7 @@ def complete_task(
     auditable event. Approving a card out of ``review`` stays exempt.
     """
     now = int(time.time())
+    _check_pre(conn, task_id, preconditions)
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
@@ -2642,6 +2795,7 @@ def complete_task(
     if acceptance is False:
         return False
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         # Hard invariant even for human review approval: a parent may have
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
@@ -2700,6 +2854,7 @@ def complete_task(
             _completed_event_payload(result, event_summary, verified_cards, metadata),
             run_id=run_id,
         )
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
@@ -3017,6 +3172,8 @@ def edit_task(
     body: Optional[str] = None, priority: Optional[int] = None,
     result: Optional[str] = None, summary: Optional[str] = None,
     metadata: Optional[dict] = None, board: Optional[str] = None,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
 ) -> bool:
     """Edit task fields, optionally backfilling a completed task's result."""
     changed_fields = [
@@ -3024,6 +3181,7 @@ def edit_task(
         if value is not None
     ]
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
@@ -3085,6 +3243,7 @@ def edit_task(
                 },
                 run_id=run_id,
             )
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
     notify_task_updated(conn, task_id, changed_fields, board=board)
     return True
 
@@ -3092,6 +3251,8 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3110,6 +3271,7 @@ def block_task(
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         cur_row = conn.execute(
             "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -3136,6 +3298,7 @@ def block_task(
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
             })
+            _append_optional_comment(conn, task_id, comment_author, comment_body)
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
         requested_kind = kind
@@ -3174,6 +3337,7 @@ def block_task(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
         blocked_task = get_task(conn, task_id)
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
@@ -3227,6 +3391,8 @@ def request_review(
     conn: sqlite3.Connection, task_id: str, *, summary: Optional[str] = None,
     metadata: Optional[dict] = None, reviewer: Optional[str] = None,
     expected_run_id: Optional[int] = None, force: bool = False, with_reason: bool = False,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
 ):
     """``running``/``ready`` -> ``review``; never touches block recurrence accounting.
 
@@ -3261,6 +3427,7 @@ def request_review(
     staged_copies: list[Path] = []
     try:
         with write_txn(conn):
+            _check_pre(conn, task_id, preconditions)
             if not _parents_satisfied(conn, task_id):
                 return _ret(False, "parent dependencies are not satisfied")
             trow = conn.execute(
@@ -3345,6 +3512,7 @@ def request_review(
             if staged:
                 payload["artifacts"] = staged
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
+            _append_optional_comment(conn, task_id, comment_author, comment_body)
     except Exception:
         if staged_copies:
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
@@ -3374,6 +3542,8 @@ def _nonblank_str(value: Any) -> Optional[str]:
 
 def request_changes(
     conn: sqlite3.Connection, task_id: str, *, reason: str, expected_run_id: Optional[int] = None,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
 ) -> tuple[bool, Optional[str]]:
     """Close an active reviewer run (claimed from ``review``) and hand the task
     back to the implementer from the latest ``review_requested`` event, parent
@@ -3383,6 +3553,7 @@ def request_changes(
         return False, "reason is required"
 
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         task_row = conn.execute(
             "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
@@ -3439,47 +3610,66 @@ def request_changes(
             },
             run_id=run_id,
         )
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
     return True, implementer
 
 
 def promote_task(
     conn: sqlite3.Connection, task_id: str, *, actor: str, reason: Optional[str] = None,
-    dry_run: bool = False,
+    dry_run: bool = False, preconditions: Optional[Any] = None,
+    comment_author: Optional[str] = None, comment_body: Optional[str] = None,
 ) -> tuple[bool, Optional[str]]:
     """Operator promotion ``todo``/``blocked`` -> ``ready`` with an audit event.
     Refused while a parent is unfinished; ``dry_run`` only validates.
     Returns ``(ok, reason)``."""
-    cur_status = _task_status(conn, task_id)
-    if cur_status is None:
-        return False, f"task {task_id} not found"
-
-    if cur_status not in ("todo", "blocked"):
-        return False, (
-            f"task {task_id} is {cur_status!r}; promote only applies to "
-            f"'todo' or 'blocked'"
-        )
-
-    # No override: claim_task demotes ready -> todo on an undone parent whichever
-    # writer set 'ready', so a forced promotion would only report a success the
-    # first claim silently reverts (#106195). The dependency itself is the knob.
-    parents = conn.execute(
-        "SELECT t.id, t.status FROM tasks t "
-        "JOIN task_links l ON l.parent_id = t.id "
-        "WHERE l.child_id = ?", (task_id,),
-    ).fetchall()
-    unsatisfied = [p["id"] for p in parents if p["status"] not in ("done", "archived")]
-    if unsatisfied:
-        return False, (
-            f"unsatisfied parent dependencies: {', '.join(unsatisfied)} "
-            f"(the ready -> running claim re-checks parents, so promotion cannot "
-            f"bypass them; complete the parents or drop the link with "
-            f"`hermes kanban unlink <parent_id> {task_id}`)"
-        )
-
     if dry_run:
+        _check_pre(conn, task_id, preconditions)
+        cur_status = _task_status(conn, task_id)
+        if cur_status is None:
+            return False, f"task {task_id} not found"
+        if cur_status not in ("todo", "blocked"):
+            return False, (
+                f"task {task_id} is {cur_status!r}; promote only applies to "
+                f"'todo' or 'blocked'"
+            )
+        parents = conn.execute(
+            "SELECT t.id, t.status FROM tasks t "
+            "JOIN task_links l ON l.parent_id = t.id "
+            "WHERE l.child_id = ?", (task_id,),
+        ).fetchall()
+        unsatisfied = [p["id"] for p in parents if p["status"] not in ("done", "archived")]
+        if unsatisfied:
+            return False, (
+                f"unsatisfied parent dependencies: {', '.join(unsatisfied)} "
+                f"(the ready -> running claim re-checks parents, so promotion cannot "
+                f"bypass them; complete the parents or drop the link with "
+                f"`hermes kanban unlink <parent_id> {task_id}`)"
+            )
         return True, None
 
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
+        cur_status = _task_status(conn, task_id)
+        if cur_status is None:
+            return False, f"task {task_id} not found"
+        if cur_status not in ("todo", "blocked"):
+            return False, (
+                f"task {task_id} is {cur_status!r}; promote only applies to "
+                f"'todo' or 'blocked'"
+            )
+        parents = conn.execute(
+            "SELECT t.id, t.status FROM tasks t "
+            "JOIN task_links l ON l.parent_id = t.id "
+            "WHERE l.child_id = ?", (task_id,),
+        ).fetchall()
+        unsatisfied = [p["id"] for p in parents if p["status"] not in ("done", "archived")]
+        if unsatisfied:
+            return False, (
+                f"unsatisfied parent dependencies: {', '.join(unsatisfied)} "
+                f"(the ready -> running claim re-checks parents, so promotion cannot "
+                f"bypass them; complete the parents or drop the link with "
+                f"`hermes kanban unlink <parent_id> {task_id}`)"
+            )
         upd = conn.execute(
             "UPDATE tasks SET status = 'ready' "
             "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
@@ -3487,6 +3677,7 @@ def promote_task(
         if upd.rowcount != 1:
             return False, f"task {task_id} status changed during promotion"
         _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
 
     return True, None
 
@@ -3521,11 +3712,16 @@ def _landing_status_after_parents(conn: sqlite3.Connection, task_id: str) -> str
     return "ready" if _parents_satisfied(conn, task_id) else "todo"
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(
+    conn: sqlite3.Connection, task_id: str,
+    *, preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
+) -> bool:
     """``blocked``/``scheduled`` -> its resumable phase (parent re-gated; ``review``
     when that is where it left off), closing any leaked run first."""
     now = int(time.time())
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         resume_status = (
             _resume_status_from_events(conn, task_id)
             if _task_status(conn, task_id) == "blocked"
@@ -3562,16 +3758,22 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                 else None
             ),
         )
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
         return True
 
 
-def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def reopen_review_task(
+    conn: sqlite3.Connection, task_id: str,
+    *, preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
+) -> bool:
     """``review`` -> ``ready``/``todo`` so the implementer re-runs on the new
     comments; restores the implementer from the ``review_requested`` event.
     Preserves ``consecutive_failures`` and the block loop counter (review is
     not a block; only :func:`complete_task` clears them)."""
     now = int(time.time())
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         _reclaim_dangling_run(
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",
@@ -3598,6 +3800,7 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
         _append_event(
             conn, task_id, "review_reopened", payload if payload != {"status": "ready"} else None,
         )
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
         return True
 
 
@@ -3753,7 +3956,11 @@ def specify_triage_task(
     return True
 
 
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(
+    conn: sqlite3.Connection, task_id: str, *, signal_fn=None,
+    preconditions: Optional[Any] = None, comment_author: Optional[str] = None,
+    comment_body: Optional[str] = None,
+) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
 
     Clearing ``worker_pid`` in the DB alone left the OS process running past its
@@ -3768,6 +3975,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     the ``archived`` event stays atomic with the status flip.
     """
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         row = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
             (task_id,),
@@ -3789,6 +3997,7 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
             summary="task archived with run still active",
         )
         _append_event(conn, task_id, "archived", None, run_id=run_id)
+        _append_optional_comment(conn, task_id, comment_author, comment_body)
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
         with write_txn(conn):
@@ -3807,10 +4016,14 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
 
 
-def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def delete_archived_task(
+    conn: sqlite3.Connection, task_id: str,
+    *, preconditions: Optional[Any] = None,
+) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
     archived first so data loss takes two deliberate actions."""
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         if _task_status(conn, task_id) != "archived":
             return False
         _delete_task_relations(conn, task_id)
@@ -3818,9 +4031,13 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         return cur.rowcount == 1
 
 
-def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def delete_task(
+    conn: sqlite3.Connection, task_id: str,
+    *, preconditions: Optional[Any] = None,
+) -> bool:
     """Hard-delete a task and its related rows in one txn; False when not found."""
     with write_txn(conn):
+        _check_pre(conn, task_id, preconditions)
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False

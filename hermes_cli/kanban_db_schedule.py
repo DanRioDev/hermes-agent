@@ -156,6 +156,8 @@ def wake_due_scheduled(conn: sqlite3.Connection, now: int) -> int:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, until: Optional[str] = None,
+    preconditions: Optional[Any] = None,
+    comment_author: Optional[str] = None, comment_body: Optional[str] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable).
 
@@ -169,6 +171,7 @@ def schedule_task(
 
     deadline = resolve_deadline(reason, until)
     with _kb.write_txn(conn):
+        _kb._check_pre(conn, task_id, preconditions)
         params: list[Any] = [deadline, task_id]
         sql = """
             UPDATE tasks
@@ -190,4 +193,6 @@ def schedule_task(
         )
         extra = {"scheduled_until": deadline} if deadline is not None else {}
         _kb._append_event(conn, task_id, "scheduled", {"reason": reason, **extra}, run_id=run_id)
+        if comment_body:
+            _kb.add_comment(conn, task_id, comment_author or "operator", comment_body)
         return True

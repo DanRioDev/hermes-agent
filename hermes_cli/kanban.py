@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import shlex
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -181,6 +182,12 @@ def kanban_command(args: argparse.Namespace) -> int:
         # KanbanDbCorruptError, which would turn every repair into "could not initialize database".
         if action == "repair":
             return _cmd_repair(args)
+        # A TUI inspection must never initialize or migrate the pinned board.
+        if action in ("diagnostics", "diag") and getattr(args, "read_only", False):
+            try:
+                return _cmd_diagnostics(args)
+            except (sqlite3.Error, ValueError, RuntimeError, PermissionError) as exc:
+                return _err(f"kanban: could not read diagnostics: {exc}")
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
         try:
@@ -492,11 +499,17 @@ def _cmd_show(args: argparse.Namespace) -> int:
             graph = kb.task_graph_context(conn, task.id)
 
     if want_json:
+        from hermes_cli import kanban_preconditions as kp
+
+        with kbc.connect_closing() as conn:
+            snap = kp.task_state_snapshot(conn, task.id)
         _print_json({
             "task": _task_to_dict(task), "latest_summary": latest_summary, "parents": parents, "children": children,
             "comments": [_obj_dict(c, ("author", "body", "created_at")) for c in comments],
             "events": [_obj_dict(e, ("kind", "payload", "created_at", "run_id")) for e in events],
             "runs": [_obj_dict(r, _SHOW_RUN_FIELDS) for r in runs],
+            "revision": snap["revision"] if snap else None,
+            "snapshot": snap,
         })
         return 0
 
@@ -570,12 +583,321 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_preconditions_or_err(args: argparse.Namespace, action: str, task_id: Optional[str]):
+    """Return ``(preconditions_or_None, rc_or_None)``; emits JSON or stderr on invalid flags."""
+    from hermes_cli import kanban_preconditions as kp
+
+    try:
+        pre = kp.OperatorPreconditions.from_args(args)
+    except ValueError as exc:
+        if getattr(args, "json", False):
+            _print_json(kp.make_receipt(
+                ok=False,
+                outcome="invalid_argument",
+                action=action,
+                board=kb.get_current_board(),
+                task_id=task_id,
+                conflict_code="invalid_precondition",
+                message=str(exc),
+                db_committed=False,
+                comment_written=False,
+            ))
+        else:
+            _err(f"kanban: {exc}", 2)
+        return None, 2
+    return (None if pre.is_empty() else pre), None
+
+
+def _latest_worker_signal(conn, task_id: str, min_event_id: int) -> Optional[dict]:
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND id > ? "
+        "AND kind IN ('reclaim_worker_termination', 'archive_worker_termination') "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, min_event_id),
+    ).fetchone()
+    if not row or not row["payload"]:
+        return None
+    try:
+        parsed = json.loads(row["payload"])
+        return parsed if isinstance(parsed, dict) else {"raw": parsed}
+    except Exception:
+        return {"raw": row["payload"]}
+
+
+def _run_single_guarded(
+    args: argparse.Namespace,
+    action: str,
+    task_id: str,
+    fn,
+    *,
+    ok_msg_fn,
+    fail_msg_fn,
+    fail_code: str = "refused",
+    comment_written: bool = False,
+    capture_worker_signal: bool = False,
+    extra_fn=None,
+) -> int:
+    from hermes_cli import kanban_preconditions as kp
+
+    pre, rc = _parse_preconditions_or_err(args, action, task_id)
+    if rc is not None:
+        return rc
+    want_json = bool(getattr(args, "json", False))
+    with kbc.connect_closing() as conn:
+        before = kp.task_state_snapshot(conn, task_id) if want_json else None
+        try:
+            result = fn(conn, pre)
+        except kp.PreconditionError as exc:
+            if want_json:
+                _print_json(kp.make_receipt(
+                    ok=False,
+                    outcome=("not_found" if exc.code == "not_found" else "conflict"),
+                    action=action,
+                    board=kb.get_current_board(),
+                    task_id=exc.task_id,
+                    conflict_code=exc.code,
+                    message=exc.message,
+                    before=exc.snapshot,
+                    after=exc.snapshot,
+                    db_committed=False,
+                    comment_written=False,
+                    extra={"expected": exc.expected, "actual": exc.actual},
+                ))
+            else:
+                _err(f"kanban {action}: {exc.message}")
+            return 1
+        except (kb.LiveClaimError, kb.EmptyCompletionError, kb.AttachmentTooLarge, ValueError, RuntimeError) as exc:
+            after = kp.task_state_snapshot(conn, task_id) if want_json else None
+            if isinstance(exc, kb.LiveClaimError):
+                code = "live_claim"
+            elif isinstance(exc, kb.EmptyCompletionError):
+                code = "empty_completion"
+            elif isinstance(exc, kb.AttachmentTooLarge):
+                code = "attachment_too_large"
+            else:
+                code = "invalid_state"
+            if want_json:
+                _print_json(kp.make_receipt(
+                    ok=False,
+                    outcome="refused",
+                    action=action,
+                    board=kb.get_current_board(),
+                    task_id=task_id,
+                    conflict_code=code,
+                    message=str(exc),
+                    before=before,
+                    after=after,
+                    db_committed=False,
+                    comment_written=False,
+                ))
+            else:
+                err_rc = 2 if (action == "set-model" and isinstance(exc, (ValueError, RuntimeError))) else 1
+                _err(f"kanban: {exc}", err_rc)
+            return 2 if (not want_json and action == "set-model" and isinstance(exc, (ValueError, RuntimeError))) else 1
+
+        if result:
+            after = kp.task_state_snapshot(conn, task_id) if want_json else None
+            worker_signal = (
+                _latest_worker_signal(conn, task_id, before["max_event_id"] if before else 0)
+                if (want_json and capture_worker_signal)
+                else None
+            )
+            msg = ok_msg_fn(conn, result)
+            if want_json:
+                _print_json(kp.make_receipt(
+                    ok=True,
+                    outcome="applied",
+                    action=action,
+                    board=kb.get_current_board(),
+                    task_id=task_id,
+                    message=msg,
+                    before=before,
+                    after=after,
+                    db_committed=True,
+                    comment_written=comment_written,
+                    worker_signal=worker_signal,
+                    extra=(extra_fn(conn, result) if extra_fn else None),
+                ))
+            else:
+                print(msg)
+            return 0
+
+        after = kp.task_state_snapshot(conn, task_id) if want_json else None
+        msg = fail_msg_fn(conn)
+        if want_json:
+            _print_json(kp.make_receipt(
+                ok=False,
+                outcome=("not_found" if after is None else "refused"),
+                action=action,
+                board=kb.get_current_board(),
+                task_id=task_id,
+                conflict_code=("not_found" if after is None else fail_code),
+                message=msg,
+                before=before,
+                after=after,
+                db_committed=False,
+                comment_written=False,
+            ))
+        else:
+            _err(msg)
+        return 1
+
+
+def _run_bulk_guarded(
+    args: argparse.Namespace,
+    action: str,
+    ids: list[str],
+    per_id_fn,
+    *,
+    ok_msg_fn,
+    fail_msg_fn,
+    fail_code: str = "refused",
+    comment_written: bool = False,
+    capture_worker_signal: bool = False,
+) -> int:
+    from hermes_cli import kanban_preconditions as kp
+
+    pre, rc = _parse_preconditions_or_err(args, action, ids[0] if len(ids) == 1 else None)
+    if rc is not None:
+        return rc
+    want_json = bool(getattr(args, "json", False))
+    receipts: list[dict] = []
+    failed = False
+    board = kb.get_current_board()
+    with kbc.connect_closing() as conn:
+        for tid in ids:
+            before = kp.task_state_snapshot(conn, tid) if want_json else None
+            try:
+                ok = bool(per_id_fn(conn, tid, pre))
+            except kp.PreconditionError as exc:
+                failed = True
+                if want_json:
+                    receipts.append(kp.make_receipt(
+                        ok=False,
+                        outcome=("not_found" if exc.code == "not_found" else "conflict"),
+                        action=action,
+                        board=board,
+                        task_id=exc.task_id,
+                        conflict_code=exc.code,
+                        message=exc.message,
+                        before=exc.snapshot,
+                        after=exc.snapshot,
+                        db_committed=False,
+                        comment_written=False,
+                        extra={"expected": exc.expected, "actual": exc.actual},
+                    ))
+                else:
+                    print(f"kanban {action}: {exc.message}", file=sys.stderr)
+                continue
+            except (kb.LiveClaimError, kb.EmptyCompletionError, ValueError, RuntimeError) as exc:
+                failed = True
+                after = kp.task_state_snapshot(conn, tid) if want_json else None
+                code = (
+                    "live_claim" if isinstance(exc, kb.LiveClaimError)
+                    else "empty_completion" if isinstance(exc, kb.EmptyCompletionError)
+                    else "invalid_state"
+                )
+                if want_json:
+                    receipts.append(kp.make_receipt(
+                        ok=False,
+                        outcome="refused",
+                        action=action,
+                        board=board,
+                        task_id=tid,
+                        conflict_code=code,
+                        message=str(exc),
+                        before=before,
+                        after=after,
+                        db_committed=False,
+                        comment_written=False,
+                    ))
+                else:
+                    print(fail_msg_fn(conn, tid, exc), file=sys.stderr)
+                continue
+
+            if ok:
+                msg = ok_msg_fn(conn, tid)
+                if want_json:
+                    after = kp.task_state_snapshot(conn, tid)
+                    worker_signal = (
+                        _latest_worker_signal(conn, tid, before["max_event_id"] if before else 0)
+                        if capture_worker_signal
+                        else None
+                    )
+                    receipts.append(kp.make_receipt(
+                        ok=True,
+                        outcome="applied",
+                        action=action,
+                        board=board,
+                        task_id=tid,
+                        message=msg,
+                        before=before,
+                        after=after,
+                        db_committed=True,
+                        comment_written=comment_written,
+                        worker_signal=worker_signal,
+                    ))
+                else:
+                    print(msg)
+            else:
+                failed = True
+                msg = fail_msg_fn(conn, tid, None)
+                if want_json:
+                    after = kp.task_state_snapshot(conn, tid)
+                    receipts.append(kp.make_receipt(
+                        ok=False,
+                        outcome=("not_found" if after is None else "refused"),
+                        action=action,
+                        board=board,
+                        task_id=tid,
+                        conflict_code=("not_found" if after is None else fail_code),
+                        message=msg,
+                        before=before,
+                        after=after,
+                        db_committed=False,
+                        comment_written=False,
+                    ))
+                else:
+                    print(msg, file=sys.stderr)
+    if want_json:
+        _print_json(receipts[0] if len(receipts) == 1 else receipts)
+    return 1 if failed else 0
+
+
+def _cmd_capabilities(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_preconditions as kp
+
+    caps = kp.operator_capabilities()
+    if _json_out(args, caps):
+        return 0
+    print(f"Contract: {caps['contract']} (revision: {caps['revision_algorithm']})")
+    print(f"Precondition flags: {', '.join(caps['precondition_flags'])}")
+    print("Operations:")
+    for name, info in caps["operations"].items():
+        status = "supported+guarded" if (info["supported"] and info["guarded"]) else "UNSUPPORTED"
+        notes = []
+        if info.get("atomic_comment"):
+            notes.append("atomic-comment")
+        if info.get("worker_signal_separated"):
+            notes.append("worker-signal-separated")
+        if info.get("reason"):
+            notes.append(info["reason"])
+        suffix = f" ({'; '.join(notes)})" if notes else ""
+        print(f"  {name:22s} {status}{suffix}")
+    return 0
+
+
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
-    with kbc.connect_closing() as conn:
-        ok = kb.assign_task(conn, args.task_id, profile)
-    return _ok_or_err(ok, f"no such task: {args.task_id}",
-                      f"Assigned {args.task_id} to {profile or '(unassigned)'}")
+    return _run_single_guarded(
+        args,
+        "assign",
+        args.task_id,
+        lambda conn, pre: kb.assign_task(conn, args.task_id, profile, preconditions=pre),
+        ok_msg_fn=lambda _conn, _res: f"Assigned {args.task_id} to {profile or '(unassigned)'}",
+        fail_msg_fn=lambda _conn: f"no such task: {args.task_id}",
+        fail_code="not_found",
+    )
 
 
 def _cmd_set_model(args: argparse.Namespace) -> int:
@@ -583,37 +905,55 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
     if model is not None and model.lower() in {"none", "-", "null", ""}:
         model = None
     provider = getattr(args, "provider", None)
-    try:
-        with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
-    except (ValueError, RuntimeError) as exc:
-        return _err(f"kanban: {exc}", 2)
-    if not ok:
-        return _err(f"no such task: {args.task_id}")
-    if model:
-        label = f"{provider}:{model}" if provider else model
-        print(f"Set model override on {args.task_id}: {label} (applies on next dispatch)")
-    else:
-        print(f"Cleared model override on {args.task_id} (worker uses its profile default)")
-    return 0
+
+    def _ok_msg(_conn, _res) -> str:
+        if model:
+            label = f"{provider}:{model}" if provider else model
+            return f"Set model override on {args.task_id}: {label} (applies on next dispatch)"
+        return f"Cleared model override on {args.task_id} (worker uses its profile default)"
+
+    return _run_single_guarded(
+        args,
+        "set-model",
+        args.task_id,
+        lambda conn, pre: kb.set_model_override(conn, args.task_id, model, provider=provider, preconditions=pre),
+        ok_msg_fn=_ok_msg,
+        fail_msg_fn=lambda _conn: f"no such task: {args.task_id}",
+        fail_code="not_found",
+    )
 
 
 def _cmd_reclaim(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
-        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None))
-    return _ok_or_err(ok, f"cannot reclaim {args.task_id} (not running or unknown id)",
-                      f"Reclaimed {args.task_id}")
+    reason = getattr(args, "reason", None)
+    return _run_single_guarded(
+        args,
+        "reclaim",
+        args.task_id,
+        lambda conn, pre: kb.reclaim_task(conn, args.task_id, reason=reason, preconditions=pre),
+        ok_msg_fn=lambda _conn, _res: f"Reclaimed {args.task_id}",
+        fail_msg_fn=lambda _conn: f"cannot reclaim {args.task_id} (not running or unknown id)",
+        capture_worker_signal=True,
+    )
 
 
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     reclaim = bool(getattr(args, "reclaim", False))
-    with kbc.connect_closing() as conn:
-        ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim, reason=getattr(args, "reason", None))
-    return _ok_or_err(
-        ok,
-        f"cannot reassign {args.task_id} (unknown id, or still running — pass --reclaim to release first)",
-        f"Reassigned {args.task_id} to {profile or '(unassigned)'}" + (" (claim reclaimed)" if reclaim else ""),
+    reason = getattr(args, "reason", None)
+    return _run_single_guarded(
+        args,
+        "reassign",
+        args.task_id,
+        lambda conn, pre: kb.reassign_task(
+            conn, args.task_id, profile, reclaim_first=reclaim, reason=reason, preconditions=pre,
+        ),
+        ok_msg_fn=lambda _conn, _res: (
+            f"Reassigned {args.task_id} to {profile or '(unassigned)'}" + (" (claim reclaimed)" if reclaim else "")
+        ),
+        fail_msg_fn=lambda _conn: (
+            f"cannot reassign {args.task_id} (unknown id, or still running — pass --reclaim to release first)"
+        ),
+        capture_worker_signal=reclaim,
     )
 
 
@@ -638,7 +978,18 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
 
     diag_config = kd.config_from_runtime_config(load_config())
 
-    with kbc.connect_closing() as conn:
+    if getattr(args, "read_only", False):
+        from sqlite_support import read_only_db_uri
+
+        connection = sqlite3.connect(read_only_db_uri(kb.kanban_db_path()), uri=True, timeout=0.25)
+        connection.row_factory = sqlite3.Row
+        connection.text_factory = kb._lossy_text
+        connection_scope = contextlib.closing(connection)
+    else:
+        connection_scope = kbc.connect_closing()
+    with connection_scope as conn:
+        if getattr(args, "read_only", False):
+            conn.execute("BEGIN")  # Keep the task, history, and dependency graph in one snapshot.
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
             task = kb.get_task(conn, args.task)
@@ -710,26 +1061,43 @@ def _cmd_link(args: argparse.Namespace) -> int:
     expected_child_run_id = (
         _worker_run_id_for(args.child_id)
         if args.child_id == os.environ.get("HERMES_KANBAN_TASK") else None)
-    with kbc.connect_closing() as conn:
-        gated = kb.link_tasks(conn, args.parent_id, args.child_id,
-                              expected_child_run_id=expected_child_run_id)
-    print(f"Linked {args.parent_id} -> {args.child_id}")
-    if gated:
-        print(
-            f"Note: {args.child_id} was ready and is now todo — parent "
-            f"{args.parent_id} is not done yet. The ready -> running claim "
-            f"re-checks parents, so the child only runs after the parent "
-            f"completes; use `hermes kanban unlink {args.parent_id} {args.child_id}` "
-            f"to run it now."
-        )
-    return 0
+
+    def _ok_msg(_conn, res) -> str:
+        msg = f"Linked {args.parent_id} -> {args.child_id}"
+        if res.get("gated"):
+            msg += (
+                f"\nNote: {args.child_id} was ready and is now todo — parent "
+                f"{args.parent_id} is not done yet. The ready -> running claim "
+                f"re-checks parents, so the child only runs after the parent "
+                f"completes; use `hermes kanban unlink {args.parent_id} {args.child_id}` "
+                f"to run it now."
+            )
+        return msg
+
+    return _run_single_guarded(
+        args,
+        "link",
+        args.child_id,
+        lambda conn, pre: {"gated": kb.link_tasks(
+            conn, args.parent_id, args.child_id,
+            expected_child_run_id=expected_child_run_id, preconditions=pre,
+        )},
+        ok_msg_fn=_ok_msg,
+        fail_msg_fn=lambda _conn: f"cannot link {args.parent_id} -> {args.child_id}",
+        extra_fn=lambda _conn, res: {"parent_id": args.parent_id, "child_id": args.child_id, "gated": bool(res.get("gated"))},
+    )
 
 
 def _cmd_unlink(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
-        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id)
-    return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
-                      f"Unlinked {args.parent_id} -> {args.child_id}")
+    return _run_single_guarded(
+        args,
+        "unlink",
+        args.child_id,
+        lambda conn, pre: kb.unlink_tasks(conn, args.parent_id, args.child_id, preconditions=pre),
+        ok_msg_fn=lambda _conn, _res: f"Unlinked {args.parent_id} -> {args.child_id}",
+        fail_msg_fn=lambda _conn: f"No such link: {args.parent_id} -> {args.child_id}",
+        extra_fn=lambda _conn, _res: {"parent_id": args.parent_id, "child_id": args.child_id},
+    )
 
 
 def _cmd_claim(args: argparse.Namespace) -> int:
@@ -756,10 +1124,16 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             suffix = f"\n\n[trimmed to {args.max_len} chars by --max-len]"
             body = body[: max(0, args.max_len - len(suffix))].rstrip() + suffix
     author = args.author or _profile_author()
-    with kbc.connect_closing() as conn:
-        kb.add_comment(conn, args.task_id, author, body)
-    print(f"Comment added to {args.task_id}")
-    return 0
+    return _run_single_guarded(
+        args,
+        "comment",
+        args.task_id,
+        lambda conn, pre: kb.add_comment(conn, args.task_id, author, body, preconditions=pre),
+        ok_msg_fn=lambda _conn, _res: f"Comment added to {args.task_id}",
+        fail_msg_fn=lambda _conn: f"cannot add comment to {args.task_id}",
+        comment_written=True,
+        extra_fn=lambda _conn, cid: {"comment_id": cid},
+    )
 
 
 def _cmd_attach(args: argparse.Namespace) -> int:
@@ -770,19 +1144,38 @@ def _cmd_attach(args: argparse.Namespace) -> int:
 
     src = Path(args.path).expanduser()
     if not src.is_file():
+        if getattr(args, "json", False):
+            from hermes_cli import kanban_preconditions as kp
+
+            _print_json(kp.make_receipt(
+                ok=False,
+                outcome="invalid_argument",
+                action="attach",
+                board=kb.get_current_board(),
+                task_id=args.task_id,
+                conflict_code="file_not_found",
+                message=f"kanban: no such file: {src}",
+                db_committed=False,
+                comment_written=False,
+            ))
+            return 1
         return _err(f"kanban: no such file: {src}")
     data = src.read_bytes()
     name = args.name or src.name
     content_type = args.content_type or mimetypes.guess_type(name)[0]
     uploaded_by = args.author or _profile_author()
-    try:
-        with kbc.connect_closing() as conn:
-            att_id = kb.store_attachment_bytes(conn, args.task_id, name, data, content_type=content_type,
-                                               uploaded_by=uploaded_by)
-    except kb.AttachmentTooLarge as exc:
-        return _err(f"kanban: {exc}")
-    print(f"Attached {name} to {args.task_id} (attachment {att_id}, {len(data)} bytes)")
-    return 0
+    return _run_single_guarded(
+        args,
+        "attach",
+        args.task_id,
+        lambda conn, pre: kb.store_attachment_bytes(
+            conn, args.task_id, name, data, content_type=content_type,
+            uploaded_by=uploaded_by, preconditions=pre,
+        ),
+        ok_msg_fn=lambda _conn, att_id: f"Attached {name} to {args.task_id} (attachment {att_id}, {len(data)} bytes)",
+        fail_msg_fn=lambda _conn: f"cannot attach {name} to {args.task_id}",
+        extra_fn=lambda _conn, att_id: {"attachment_id": att_id, "filename": name, "bytes": len(data)},
+    )
 
 
 def _cmd_attachments(args: argparse.Namespace) -> int:
@@ -804,11 +1197,77 @@ def _cmd_attachments(args: argparse.Namespace) -> int:
 
 
 def _cmd_attach_rm(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_preconditions as kp
+
+    pre, rc = _parse_preconditions_or_err(args, "attach-rm", None)
+    if rc is not None:
+        return rc
+    want_json = bool(getattr(args, "json", False))
     with kbc.connect_closing() as conn:
-        removed = kb.delete_attachment(conn, args.attachment_id)
-    if removed is None:
-        return _err(f"no such attachment: {args.attachment_id}")
-    print(f"Deleted attachment {args.attachment_id} ({removed.filename}) from {removed.task_id}")
+        att_row = conn.execute(
+            "SELECT task_id FROM task_attachments WHERE id = ?", (args.attachment_id,)
+        ).fetchone()
+        tid = str(att_row["task_id"]) if att_row else None
+        before = kp.task_state_snapshot(conn, tid) if (want_json and tid) else None
+        try:
+            removed = kb.delete_attachment(conn, args.attachment_id, preconditions=pre)
+        except kp.PreconditionError as exc:
+            if want_json:
+                _print_json(kp.make_receipt(
+                    ok=False,
+                    outcome=("not_found" if exc.code == "not_found" else "conflict"),
+                    action="attach-rm",
+                    board=kb.get_current_board(),
+                    task_id=tid,
+                    conflict_code=exc.code,
+                    message=exc.message,
+                    before=exc.snapshot,
+                    after=exc.snapshot,
+                    db_committed=False,
+                    comment_written=False,
+                    extra={"attachment_id": args.attachment_id, "expected": exc.expected, "actual": exc.actual},
+                ))
+            else:
+                _err(f"kanban attach-rm: {exc.message}")
+            return 1
+        if removed is None:
+            msg = f"no such attachment: {args.attachment_id}"
+            if want_json:
+                _print_json(kp.make_receipt(
+                    ok=False,
+                    outcome="not_found",
+                    action="attach-rm",
+                    board=kb.get_current_board(),
+                    task_id=tid,
+                    conflict_code="not_found",
+                    message=msg,
+                    before=before,
+                    after=before,
+                    db_committed=False,
+                    comment_written=False,
+                    extra={"attachment_id": args.attachment_id},
+                ))
+            else:
+                _err(msg)
+            return 1
+        msg = f"Deleted attachment {args.attachment_id} ({removed.filename}) from {removed.task_id}"
+        if want_json:
+            after = kp.task_state_snapshot(conn, removed.task_id)
+            _print_json(kp.make_receipt(
+                ok=True,
+                outcome="applied",
+                action="attach-rm",
+                board=kb.get_current_board(),
+                task_id=removed.task_id,
+                message=msg,
+                before=before,
+                after=after,
+                db_committed=True,
+                comment_written=False,
+                extra={"attachment_id": args.attachment_id, "filename": removed.filename},
+            ))
+        else:
+            print(msg)
     return 0
 
 
@@ -907,41 +1366,52 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(raw_meta)
     if rc:
         return rc
-    fail_msg: dict[str, str] = {}
-    with kbc.connect_closing() as conn:
-        def op(tid):
-            gate_err = _goal_gate_error(
-                conn, tid, (summary or args.result or "").strip(), "completion",
-                "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
-                "Provide evidence matching the task's acceptance criteria.")
-            if gate_err:
-                fail_msg[tid] = gate_err
-                return False
-            fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
-            try:
-                done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
-                                        expected_run_id=_worker_run_id_for(tid),
-                                        force=bool(getattr(args, "force", False)))
-            except kb.LiveClaimError:
-                fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
-                                 f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
-                                 f"--force to close its run and complete anyway.")
-                return False
-            except kb.EmptyCompletionError as empty_err:
-                fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
-                                 f"describing what was done (an empty completion is not evidence).")
-                return False
-            if not done:
-                # complete_task returns bare False for a dependency refusal too;
-                # name the open parents instead of claiming the id is unknown.
-                blockers = kb.unsatisfied_parents(conn, tid)
-                if blockers:
-                    detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
-                    fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
-                                     f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
-            return done
 
-        return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)
+    fail_msg: dict[str, str] = {}
+
+    def _per_id(conn, tid: str, pre) -> bool:
+        gate_err = _goal_gate_error(
+            conn, tid, (summary or args.result or "").strip(), "completion",
+            "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
+            "Provide evidence matching the task's acceptance criteria.")
+        if gate_err:
+            fail_msg[tid] = gate_err
+            return False
+        fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
+        done = kb.complete_task(
+            conn, tid, result=args.result, summary=summary, metadata=metadata,
+            expected_run_id=_worker_run_id_for(tid),
+            force=bool(getattr(args, "force", False)),
+            preconditions=pre,
+        )
+        if not done:
+            blockers = kb.unsatisfied_parents(conn, tid)
+            if blockers:
+                detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
+                fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
+                                 f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+        return done
+
+    def _fail_msg(_conn, tid: str, exc) -> str:
+        if isinstance(exc, kb.LiveClaimError):
+            return (f"cannot complete {tid}: a live worker is running it. Wait for the "
+                    f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
+                    f"--force to close its run and complete anyway.")
+        if isinstance(exc, kb.EmptyCompletionError):
+            return (f"cannot complete {tid}: {exc}. Pass --result/--summary "
+                    f"describing what was done (an empty completion is not evidence).")
+        if exc is not None:
+            return f"cannot complete {tid}: {exc}"
+        return fail_msg.get(tid, f"cannot complete {tid} (unknown id or terminal state)")
+
+    return _run_bulk_guarded(
+        args,
+        "complete",
+        ids,
+        _per_id,
+        ok_msg_fn=lambda _conn, tid: f"Completed {tid}",
+        fail_msg_fn=_fail_msg,
+    )
 
 
 def _cmd_edit(args: argparse.Namespace) -> int:
@@ -958,15 +1428,18 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
-    with kbc.connect_closing() as conn:
-        ok = kb.edit_task(
+    return _run_single_guarded(
+        args,
+        "edit",
+        args.task_id,
+        lambda conn, pre: kb.edit_task(
             conn, args.task_id, title=title, body=body, priority=priority,
-            result=result, summary=summary, metadata=metadata,
-        )
-    return _ok_or_err(
-        ok,
-        f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)",
-        f"Edited {args.task_id}",
+            result=result, summary=summary, metadata=metadata, preconditions=pre,
+        ),
+        ok_msg_fn=lambda _conn, _res: f"Edited {args.task_id}",
+        fail_msg_fn=lambda _conn: (
+            f"cannot edit {args.task_id} (unknown id, or --result used on a task that is not done)"
+        ),
     )
 
 
@@ -985,25 +1458,34 @@ def _cmd_block(args: argparse.Namespace) -> int:
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
-    with kbc.connect_closing() as conn:
-        def ok_msg(tid):
-            # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
-            landed = kb.get_task(conn, tid)
-            where = landed.status if landed else "blocked"
-            if where == "todo":
-                return f"{tid} → todo (dependency wait){suffix}"
-            if kind == "dependency" and where == "blocked":
-                return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
-            if where == "triage":
-                # Only a typed owner-input block carries a question for a human.
-                verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
-                           else "orchestration attention needed")
-                return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
-            return f"Blocked {tid}{suffix}"
+    comment_body = f"BLOCKED: {reason}" if reason else None
 
-        op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+    def ok_msg(conn, tid: str) -> str:
+        # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
+        landed = kb.get_task(conn, tid)
+        where = landed.status if landed else "blocked"
+        if where == "todo":
+            return f"{tid} → todo (dependency wait){suffix}"
+        if kind == "dependency" and where == "blocked":
+            return f"Blocked {tid} as needs_input (no open parent to wait on){suffix}"
+        if where == "triage":
+            verdict = ("needs a human decision" if (landed.block_kind if landed else kind) == "needs_input"
+                       else "orchestration attention needed")
+            return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
+        return f"Blocked {tid}{suffix}"
+
+    return _run_bulk_guarded(
+        args,
+        "block",
+        ids,
+        lambda conn, tid, pre: kb.block_task(
+            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid),
+            preconditions=pre, comment_author=author, comment_body=comment_body,
+        ),
+        ok_msg_fn=ok_msg,
+        fail_msg_fn=lambda _conn, tid, exc: f"cannot block {tid}: {exc}" if exc else f"cannot block {tid}",
+        comment_written=bool(comment_body),
+    )
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -1019,10 +1501,19 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
-    with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+    comment_body = f"SCHEDULED: {reason}" if reason else None
+    return _run_bulk_guarded(
+        args,
+        "schedule",
+        ids,
+        lambda conn, tid, pre: kb.schedule_task(
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), until=until,
+            preconditions=pre, comment_author=author, comment_body=comment_body,
+        ),
+        ok_msg_fn=lambda _conn, tid: f"Scheduled {tid}{suffix}",
+        fail_msg_fn=lambda _conn, tid, exc: f"cannot schedule {tid}: {exc}" if exc else f"cannot schedule {tid}",
+        comment_written=bool(comment_body),
+    )
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -1034,10 +1525,20 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
-    with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
-        return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
-                           lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
+    comment_body = f"UNBLOCK: {reason}" if reason else None
+    return _run_bulk_guarded(
+        args,
+        "unblock",
+        ids,
+        lambda conn, tid, pre: kb.unblock_task(
+            conn, tid, preconditions=pre, comment_author=author, comment_body=comment_body,
+        ),
+        ok_msg_fn=lambda _conn, tid: f"Unblocked {tid}{suffix}",
+        fail_msg_fn=lambda _conn, tid, exc: (
+            f"cannot unblock {tid}: {exc}" if exc else f"cannot unblock {tid} (not blocked/scheduled?)"
+        ),
+        comment_written=bool(comment_body),
+    )
 
 
 def _cmd_request_review(args: argparse.Namespace) -> int:
@@ -1046,33 +1547,63 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(getattr(args, "metadata", None))
     if rc:
         return rc
-    with kbc.connect_closing() as conn:
+    fail_detail: list[Optional[str]] = [None]
+
+    def _run(conn, pre):
         gate_err = _goal_gate_error(
             conn, tid, summary or "", "review handoff",
             "Record the block with kanban block instead of requesting review.",
             "Provide acceptance evidence matching the task.")
         if gate_err:
-            return _err(gate_err)
+            fail_detail[0] = gate_err
+            return False
         ok, reason = kb.request_review(
             conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
-            expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)
+            expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)),
+            with_reason=True, preconditions=pre,
+        )
         if not ok:
-            return _err(f"cannot request review for {tid}: {reason or 'not running/ready?'}")
+            fail_detail[0] = f"cannot request review for {tid}: {reason or 'not running/ready?'}"
+            return False
         persisted_run = kb.latest_run(conn, tid)
-        display_summary = persisted_run.summary if persisted_run else None
-        print(f"Requested review for {tid}" + (f": {display_summary}" if display_summary else ""))
-    return 0
+        return {"display_summary": persisted_run.summary if persisted_run else None}
+
+    return _run_single_guarded(
+        args,
+        "request-review",
+        tid,
+        _run,
+        ok_msg_fn=lambda _conn, res: (
+            f"Requested review for {tid}" + (f": {res['display_summary']}" if res.get("display_summary") else "")
+        ),
+        fail_msg_fn=lambda _conn: fail_detail[0] or f"cannot request review for {tid}",
+    )
 
 
 def _cmd_request_changes(args: argparse.Namespace) -> int:
     tid = args.task_id
     reason = " ".join(args.reason).strip()
-    with kbc.connect_closing() as conn:
-        ok, detail = kb.request_changes(conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid))
+    fail_detail: list[Optional[str]] = [None]
+
+    def _run(conn, pre):
+        ok, detail = kb.request_changes(
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), preconditions=pre,
+        )
         if not ok:
-            return _err(f"cannot request changes for {tid}: {detail or 'invalid review state'}")
-        print(f"Requested changes for {tid}" + (f"; routed to {detail}" if detail else ""))
-    return 0
+            fail_detail[0] = f"cannot request changes for {tid}: {detail or 'invalid review state'}"
+            return False
+        return {"detail": detail}
+
+    return _run_single_guarded(
+        args,
+        "request-changes",
+        tid,
+        _run,
+        ok_msg_fn=lambda _conn, res: (
+            f"Requested changes for {tid}" + (f"; routed to {res['detail']}" if res.get("detail") else "")
+        ),
+        fail_msg_fn=lambda _conn: fail_detail[0] or f"cannot request changes for {tid}",
+    )
 
 
 def _cmd_reopen_review(args: argparse.Namespace) -> int:
@@ -1082,36 +1613,73 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
     reason = getattr(args, "reason", None)
     if reason is not None:
         reason = str(kb.redact_review_value(reason.strip())).strip() or None
-    author = _profile_author() if reason else None
+    author = (_profile_author() or "operator") if reason else None
     suffix = f": {reason}" if reason else ""
-    with kbc.connect_closing() as conn:
-        def op(tid):
-            if not kb.reopen_review_task(conn, tid):
-                return False
-            if reason:
-                kb.add_comment(conn, tid, author or "operator", f"CHANGES REQUESTED: {reason}")
-            return True
-
-        return _bulk_apply(ids, op, lambda tid: f"Reopened {tid}{suffix}",
-                           lambda tid: f"cannot reopen {tid} (not in review?)")
+    comment_body = f"CHANGES REQUESTED: {reason}" if reason else None
+    return _run_bulk_guarded(
+        args,
+        "reopen-review",
+        ids,
+        lambda conn, tid, pre: kb.reopen_review_task(
+            conn, tid, preconditions=pre, comment_author=author, comment_body=comment_body,
+        ),
+        ok_msg_fn=lambda _conn, tid: f"Reopened {tid}{suffix}",
+        fail_msg_fn=lambda _conn, tid, exc: (
+            f"cannot reopen {tid}: {exc}" if exc else f"cannot reopen {tid} (not in review?)"
+        ),
+        comment_written=bool(comment_body),
+    )
 
 
 def _cmd_promote(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_preconditions as kp
+
+    pre, rc = _parse_preconditions_or_err(args, "promote", args.task_id)
+    if rc is not None:
+        return rc
     reason = _joined_words(args.reason)
     author = _profile_author()
     # Dedupe while preserving order; positional task_id always first.
     ids = list(dict.fromkeys(_bulk_ids(args)))
     dry_run = bool(args.dry_run)
+    want_json = bool(getattr(args, "json", False))
+    board = kb.get_current_board()
 
     results: list[dict[str, object]] = []
     with kbc.connect_closing() as conn:
         for tid in ids:
-            ok, err = kb.promote_task(conn, tid, actor=author, reason=reason, dry_run=dry_run)
-            results.append({"task_id": tid, "promoted": ok, "dry_run": dry_run,
-                            "reason": reason, "error": err})
+            before = kp.task_state_snapshot(conn, tid) if want_json else None
+            try:
+                ok, err = kb.promote_task(conn, tid, actor=author, reason=reason, dry_run=dry_run, preconditions=pre)
+                conflict_code = None if ok else ("not_found" if (before is None) else "refused")
+                outcome = ("dry_run" if dry_run else "applied") if ok else ("not_found" if before is None else "refused")
+            except kp.PreconditionError as exc:
+                ok, err = False, exc.message
+                conflict_code = exc.code
+                outcome = "not_found" if exc.code == "not_found" else "conflict"
+            after = kp.task_state_snapshot(conn, tid) if want_json else None
+            if want_json:
+                rec = kp.make_receipt(
+                    ok=ok,
+                    outcome=outcome,
+                    action="promote",
+                    board=board,
+                    task_id=tid,
+                    conflict_code=conflict_code,
+                    message=(f"Would promote {tid} -> ready" if (ok and dry_run) else (f"Promoted {tid} -> ready" if ok else str(err or "refused"))),
+                    before=before,
+                    after=after,
+                    db_committed=bool(ok and not dry_run),
+                    comment_written=False,
+                )
+                rec.update({"promoted": ok, "dry_run": dry_run, "reason": reason, "error": err})
+                results.append(rec)
+            else:
+                results.append({"task_id": tid, "promoted": ok, "dry_run": dry_run,
+                                "reason": reason, "error": err})
 
     failed = [r for r in results if not r["promoted"]]
-    if getattr(args, "json", False):
+    if want_json:
         # Single-id stays a flat object for back-compat; bulk emits a list.
         _print_json(results[0] if len(results) == 1 else results)
         return 0 if not failed else 1
@@ -1134,12 +1702,26 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("choose either task_ids to archive or --rm archived task_ids")
     if not ids and not purge_ids:
         return _err("at least one task_id is required")
-    with kbc.connect_closing() as conn:
-        if purge_ids:
-            return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
-                               lambda tid: f"cannot delete {tid} (must already be archived)")
-        return _bulk_apply(ids, lambda tid: kb.archive_task(conn, tid),
-                           lambda tid: f"Archived {tid}", lambda tid: f"cannot archive {tid}")
+    if purge_ids:
+        return _run_bulk_guarded(
+            args,
+            "archive-purge",
+            purge_ids,
+            lambda conn, tid, pre: kb.delete_archived_task(conn, tid, preconditions=pre),
+            ok_msg_fn=lambda _conn, tid: f"Deleted {tid}",
+            fail_msg_fn=lambda _conn, tid, exc: (
+                f"cannot delete {tid}: {exc}" if exc else f"cannot delete {tid} (must already be archived)"
+            ),
+        )
+    return _run_bulk_guarded(
+        args,
+        "archive",
+        ids,
+        lambda conn, tid, pre: kb.archive_task(conn, tid, preconditions=pre),
+        ok_msg_fn=lambda _conn, tid: f"Archived {tid}",
+        fail_msg_fn=lambda _conn, tid, exc: f"cannot archive {tid}: {exc}" if exc else f"cannot archive {tid}",
+        capture_worker_signal=True,
+    )
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
@@ -1365,7 +1947,7 @@ _HANDLERS = {
     "assignees": _cmd_assignees, "notify-subscribe": _cmd_notify_subscribe,
     "notify-list": _cmd_notify_list, "notify-unsubscribe": _cmd_notify_unsubscribe,
     "context": _cmd_context, "specify": _cmd_specify, "decompose": _cmd_decompose,
-    "gc": _cmd_gc,
+    "gc": _cmd_gc, "capabilities": _cmd_capabilities,
 }
 
 

@@ -93,6 +93,16 @@ _STEP_HANDOFF = (
     _arg("--summary", help="Structured handoff summary. Falls back to --result if omitted."),
     _arg("--metadata", help="JSON dict of structured facts to store on the latest completed run."),
 )
+_PRECONDITION_FLAGS_NO_JSON = (
+    _arg("--expected-status", help="Fail closed unless current task status matches this value"),
+    _arg("--expected-revision", help="Fail closed unless current task revision token matches"),
+    _arg("--expected-claim", help="Fail closed unless claim state matches ('none', 'claimed', or 'run:<id>')"),
+    _arg("--expected-parents", help="Comma-separated parent task IDs; fail closed on mismatch"),
+)
+_PRECONDITION_FLAGS = (
+    *_PRECONDITION_FLAGS_NO_JSON,
+    _json_flag(help="Emit typed JSON receipt"),
+)
 
 _BOARD_SPECS = [
     _cmd("list", [
@@ -248,7 +258,7 @@ _SPECS = [
     ], aliases=["ls"], help="List tasks"),
     _cmd("show", [_TASK_ID, _json_flag(), *_run_state_args("filter listed runs by task_runs column")],
          help="Show a task with comments + events"),
-    _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)")],
+    _cmd("assign", [_TASK_ID, _arg("profile", help="Profile name (or 'none' to unassign)"), *_PRECONDITION_FLAGS],
          help="Assign or reassign a task"),
     _cmd("set-model", [
         _TASK_ID,
@@ -256,23 +266,26 @@ _SPECS = [
         _arg("--provider",
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
+        *_PRECONDITION_FLAGS,
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
-    _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
+    _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON, *_PRECONDITION_FLAGS], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,
         _arg("profile", help="New profile name (or 'none' to unassign)"),
         _arg("--reclaim", action="store_true",
              help="Release any active claim before reassigning (required if task is running)"),
         _RECLAIM_REASON,
+        *_PRECONDITION_FLAGS,
     ], help="Reassign a task to a different profile, optionally reclaiming first"),
     _cmd("diagnostics", [
         _arg("--severity", choices=["warning", "error", "critical"],
              help="Only show diagnostics at or above this severity"),
         _arg("--task", help="Only show diagnostics for one task id"),
+        _arg("--read-only", action="store_true", help="Read an existing Kanban database without initializing or migrating it"),
         _json_flag(help="Emit JSON (structured) instead of the default human table"),
     ], aliases=["diag"], help="List active diagnostics on the current board"),
-    _cmd("link", [_arg("parent_id"), _arg("child_id")], help="Add a parent->child dependency"),
-    _cmd("unlink", [_arg("parent_id"), _arg("child_id")], help="Remove a parent->child dependency"),
+    _cmd("link", [_arg("parent_id"), _arg("child_id"), *_PRECONDITION_FLAGS], help="Add a parent->child dependency"),
+    _cmd("unlink", [_arg("parent_id"), _arg("child_id"), *_PRECONDITION_FLAGS], help="Remove a parent->child dependency"),
     _cmd("claim", [
         _TASK_ID,
         _arg("--ttl", type=int, default=kb.DEFAULT_CLAIM_TTL_SECONDS, help="Claim TTL in seconds (default: 900)"),
@@ -282,6 +295,7 @@ _SPECS = [
         _arg("text", nargs="+", help="Comment body"),
         _arg("--author", help="Author name (default: $HERMES_PROFILE or 'user')"),
         _arg("--max-len", type=int, help="Trim the stored comment body to this many characters"),
+        *_PRECONDITION_FLAGS,
     ], help="Append a comment"),
     _cmd("attach", [
         _TASK_ID,
@@ -289,9 +303,10 @@ _SPECS = [
         _arg("--content-type", help="MIME type (default: guessed from the file extension)"),
         _arg("--name", help="Stored filename (default: the source file's basename)"),
         _arg("--author", help="uploaded_by label (default: $HERMES_PROFILE or 'user')"),
+        *_PRECONDITION_FLAGS,
     ], help="Attach a local file to a task"),
     _cmd("attachments", [_TASK_ID, _json_flag()], help="List a task's attachments"),
-    _cmd("attach-rm", [_arg("attachment_id", type=int)], help="Delete an attachment by id"),
+    _cmd("attach-rm", [_arg("attachment_id", type=int), *_PRECONDITION_FLAGS], help="Delete an attachment by id"),
     _cmd("complete", [
         _arg("task_ids", nargs="+", help="One or more task ids (only --result applies to all of them)"),
         _arg("--result", help="Result summary"),
@@ -303,6 +318,7 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: complete a running, claimed task "
                   "even without owning its run (closes the worker's run)."),
+        *_PRECONDITION_FLAGS,
     ], help="Mark one or more tasks done"),
     _cmd("edit", [
         _TASK_ID,
@@ -311,6 +327,7 @@ _SPECS = [
         _arg("--priority", type=int, help="Replace the task priority"),
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
+        *_PRECONDITION_FLAGS,
     ], help="Edit task fields or recovery fields on an already-completed task"),
     _cmd("block", [
         _TASK_ID,
@@ -322,6 +339,7 @@ _SPECS = [
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
+        *_PRECONDITION_FLAGS,
     ], help="Mark one or more tasks blocked"),
     _cmd("schedule", [
         _TASK_ID,
@@ -330,10 +348,12 @@ _SPECS = [
              help="Wake deadline (ISO8601, e.g. 2026-10-14T09:30+03:00); the dispatcher "
                   "auto-promotes the task when it passes. No offset = the configured Hermes timezone."),
         _bulk_ids("schedule"),
+        *_PRECONDITION_FLAGS,
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
         _TASK_IDS,
+        *_PRECONDITION_FLAGS,
     ], help="Return blocked/scheduled tasks to ready, or todo while parents remain open"),
     _cmd("request-review", [
         _TASK_ID,
@@ -343,12 +363,14 @@ _SPECS = [
         _arg("--force", action="store_true",
              help="Override the live-claim guard: move a running, claimed "
                   "task to review even without owning its run (clears the worker's claim)."),
+        *_PRECONDITION_FLAGS,
     ], help="Move a task to 'review' (implementation done, awaiting review) — NOT a block"),
-    _cmd("request-changes", [_TASK_ID, _arg("reason", nargs="+", help="Concrete changes required before re-review")],
+    _cmd("request-changes", [_TASK_ID, _arg("reason", nargs="+", help="Concrete changes required before re-review"), *_PRECONDITION_FLAGS],
          help="Reviewer verdict: return the active review run to its implementer"),
     _cmd("reopen-review", [
         _TASK_IDS,
         _reason("Optional reason/note — recorded as a comment before reopening. Quote multi-word reasons."),
+        *_PRECONDITION_FLAGS,
     ], help="Send one or more review tasks back for changes (review -> ready/todo)"),
     _cmd("promote", [
         _TASK_ID,
@@ -356,12 +378,16 @@ _SPECS = [
         _bulk_ids("promote"),
         _arg("--dry-run", action="store_true", help="Validate the promotion without mutating state"),
         _arg("--json", dest="json", action="store_true", help="Emit machine-readable JSON result"),
+        *_PRECONDITION_FLAGS_NO_JSON,
     ], help="Manually move one or more todo/blocked tasks to ready (recovery path)"),
     _cmd("archive", [
         _arg("task_ids", nargs="*", help="Task ids to archive (default mode)"),
         _arg("--rm", dest="purge_ids", nargs="+",
              help="Permanently delete already-archived task ids from the board"),
+        *_PRECONDITION_FLAGS,
     ], help="Archive one or more tasks"),
+    _cmd("capabilities", [_json_flag(help="Emit operator capability & guard metadata as JSON")],
+         help="Report supported guarded operator capabilities for this Hermes host"),
     _cmd("tail", [_TASK_ID, _arg("--interval", type=float, default=1.0)], help="Follow a task's event stream"),
     _cmd("dispatch", [
         _arg("--dry-run", action="store_true", help="Don't actually spawn processes; just print what would happen"),
