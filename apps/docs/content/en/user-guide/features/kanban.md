@@ -1118,6 +1118,12 @@ This is the whole point of the separation:
 - You spot a card that needs human context → `/kanban comment t_xyz "use the 2026 schema, not 2025"` lands on the task thread and the *next* run of that task will read it in `kanban_show()`.
 - You want to know what your fleet is doing without stopping the orchestrator → `/kanban list --mine` or `/kanban stats` inspects the board without touching your main conversation.
 
+### Preview and confirm queue admission from the CLI
+
+Use `create --admission triage` to park a ticket without dispatch. Use `create --admission queue --dry-run --json` to preview queue admission for a pinned `--board`, without initializing or writing the board database. The preview reports the initial status, effective owner and dispatch eligibility. It does not start a worker.
+
+To confirm a queue admission, repeat the same create inputs and idempotency key without `--dry-run`. Pass `extra.predicted_status` as `--expected-status` and `extra.policy.policy_digest` as `--expected-policy-digest`. Live queue admission requires both values and the idempotency key. Hermes persists the previewed owner and verifies the predicted status in the same database transaction that creates the ticket. Config, board metadata and profile files are checked by digest at admission time, not locked by the SQLite transaction. A conflict requires a fresh preview. An applied receipt reports the ticket that was created, not that a worker has started.
+
 ### Auto-subscribe on `/kanban create` (gateway only)
 
 When you create a task from the gateway with `/kanban create "…"`, the originating chat (platform + chat id + thread id) is automatically subscribed to that task's terminal events (`completed`, `blocked`, `gave_up`, `crashed`, `timed_out`). You'll get one message back per terminal event — including the first line of the worker's result summary on `completed` — without having to poll or remember the task id.

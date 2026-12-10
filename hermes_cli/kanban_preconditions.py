@@ -339,7 +339,38 @@ def operator_capabilities() -> dict[str, Any]:
         "revision_algorithm": REVISION_ALGORITHM,
         "precondition_flags": list(PRECONDITION_FLAGS),
         "atomic_comment_transitions": list(ATOMIC_COMMENT_TRANSITIONS),
+        "queue_admission": {
+            "supported": True,
+            "modes": ["triage", "queue"],
+            "default_triage_safe": True,
+            "preview_flag": "--dry-run",
+            "admission_flag": "--admission",
+            "policy_digest_flag": "--expected-policy-digest",
+            "expected_status_flag": "--expected-status",
+            "idempotency_flag": "--idempotency-key",
+            "live_queue_requires": [
+                "--expected-policy-digest",
+                "--expected-status",
+                "--idempotency-key",
+            ],
+            "policy_digest_algorithm": REVISION_ALGORITHM,
+            "policy_transactional": False,
+            "policy_sources": ["config.yaml", "board.json", "profiles"],
+            "policy_guard_note": (
+                "SQLite BEGIN IMMEDIATE guards idempotency_key, parent links, and task/event creation; "
+                "config.yaml and board.json live outside kanban.db and are checked via --expected-policy-digest "
+                "rather than transactional locking."
+            ),
+        },
         "operations": {
+            "create": _op(),
+            "queue-admission": _op(
+                reason=(
+                    "Deliberate admission via `hermes kanban create --admission queue`; "
+                    "policy source (config.yaml/board.json) is checked via --expected-policy-digest, "
+                    "not SQLite-locked."
+                ),
+            ),
             "assign": _op(),
             "reclaim": _op(worker_signal_separated=True),
             "reassign": _op(worker_signal_separated=True),

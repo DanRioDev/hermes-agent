@@ -182,12 +182,19 @@ def kanban_command(args: argparse.Namespace) -> int:
         # KanbanDbCorruptError, which would turn every repair into "could not initialize database".
         if action == "repair":
             return _cmd_repair(args)
-        # A TUI inspection must never initialize or migrate the pinned board.
+        # A TUI inspection or create --dry-run must never initialize or migrate the pinned board.
         if action in ("diagnostics", "diag") and getattr(args, "read_only", False):
             try:
                 return _cmd_diagnostics(args)
             except (sqlite3.Error, ValueError, RuntimeError, PermissionError) as exc:
                 return _err(f"kanban: could not read diagnostics: {exc}")
+        if action == "capabilities":
+            return _cmd_capabilities(args)
+        if action == "create" and getattr(args, "dry_run", False):
+            try:
+                return int(_cmd_create(args) or 0)
+            except (sqlite3.Error, ValueError, RuntimeError, PermissionError) as exc:
+                return _err(f"kanban: could not preview creation: {exc}")
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
         try:
@@ -367,6 +374,69 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
+
+    admission = getattr(args, "admission", None)
+    dry_run = bool(getattr(args, "dry_run", False))
+    expected_policy_digest = getattr(args, "expected_policy_digest", None)
+    expected_status = getattr(args, "expected_status", None)
+    want_json = bool(getattr(args, "json", False))
+
+    if admission is not None or dry_run or expected_policy_digest is not None or expected_status is not None:
+        from hermes_cli import kanban_queue_admission as kqa
+
+        rc, receipt, task = kqa.execute_guarded_create(
+            title=args.title,
+            body=body,
+            assignee=args.assignee,
+            created_by=args.created_by or _profile_author(),
+            workspace_kind=ws_kind,
+            workspace_path=ws_path,
+            branch_name=branch_name,
+            project_id=getattr(args, "project", None),
+            tenant=args.tenant,
+            priority=args.priority,
+            parents=tuple(args.parent or ()),
+            triage=bool(getattr(args, "triage", False)),
+            admission=admission,
+            dry_run=dry_run,
+            expected_policy_digest=expected_policy_digest,
+            expected_status=expected_status,
+            idempotency_key=getattr(args, "idempotency_key", None),
+            max_runtime_seconds=max_runtime,
+            skills=getattr(args, "skills", None) or None,
+            max_retries=max_retries,
+            model_override=getattr(args, "model_override", None),
+            provider_override=getattr(args, "provider_override", None),
+            goal_mode=bool(getattr(args, "goal_mode", False)),
+            goal_max_turns=getattr(args, "goal_max_turns", None),
+            completion_contract=getattr(args, "completion_contract", None),
+            initial_status=getattr(args, "initial_status", "running"),
+            creator_task_id=(os.environ.get("HERMES_KANBAN_TASK")
+                             if is_dispatcher_owned_worker_context() else None),
+        )
+        if want_json:
+            if task is not None:
+                receipt.setdefault("extra", {})["task"] = _task_to_dict(task)
+            _print_json(receipt)
+            return rc
+        if rc != 0:
+            print(f"kanban create: {receipt['message']}", file=sys.stderr)
+            return rc
+        if dry_run:
+            extra = receipt.get("extra") or {}
+            policy = extra.get("policy") or {}
+            owner = policy.get("effective_owner") or "-"
+            print(f"{receipt['message']} (dry-run, owner={owner})")
+            return 0
+        assert task is not None
+        tag = " (idempotent replay)" if (receipt.get("extra") or {}).get("idempotent_replay") else ""
+        print(f"Created {task.id}  ({task.status}, assignee={task.assignee or '-'}){tag}")
+        if task.status == "ready" and task.assignee:
+            running, message = _check_dispatcher_presence()
+            if not running and message:
+                print(f"\n⚠  {message}", file=sys.stderr)
+        return 0
+
     with kbc.connect_closing() as conn:
         task_id = kb.create_task(
             conn, title=args.title, body=body, assignee=args.assignee,
@@ -635,6 +705,7 @@ def _run_single_guarded(
     fail_code: str = "refused",
     comment_written: bool = False,
     capture_worker_signal: bool = False,
+    reraise_unguarded_errors: bool = False,
     extra_fn=None,
 ) -> int:
     from hermes_cli import kanban_preconditions as kp
@@ -667,6 +738,8 @@ def _run_single_guarded(
                 _err(f"kanban {action}: {exc.message}")
             return 1
         except (kb.LiveClaimError, kb.EmptyCompletionError, kb.AttachmentTooLarge, ValueError, RuntimeError) as exc:
+            if reraise_unguarded_errors and not want_json and pre is None:
+                raise
             after = kp.task_state_snapshot(conn, task_id) if want_json else None
             if isinstance(exc, kb.LiveClaimError):
                 code = "live_claim"
@@ -1084,6 +1157,7 @@ def _cmd_link(args: argparse.Namespace) -> int:
         )},
         ok_msg_fn=_ok_msg,
         fail_msg_fn=lambda _conn: f"cannot link {args.parent_id} -> {args.child_id}",
+        reraise_unguarded_errors=True,
         extra_fn=lambda _conn, res: {"parent_id": args.parent_id, "child_id": args.child_id, "gated": bool(res.get("gated"))},
     )
 

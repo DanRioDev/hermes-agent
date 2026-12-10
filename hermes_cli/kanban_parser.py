@@ -227,6 +227,18 @@ _SPECS = [
              help="Initial card status. Use 'blocked' for cards "
                   "that require immediate human ops (R3 gate) "
                   "to skip the brief running-to-blocked transition."),
+        _arg("--admission", choices=["triage", "queue"],
+             help="Guarded admission mode: 'triage' parks safely in triage without queueing a worker; "
+                  "'queue' (Queue for Hermes) evaluates effective owner and dispatch policy fail-closed."),
+        _arg("--dry-run", action="store_true",
+             help="Read-only preview of creation/admission outcome, effective owner, and dispatch policy "
+                  "without initializing or mutating the database."),
+        _arg("--expected-policy-digest", metavar="DIGEST",
+             help="Fail with a typed conflict if the resolved queue-admission policy digest changed "
+                  "since preview (requires --admission queue)."),
+        _arg("--expected-status", metavar="STATUS",
+             help="Pin the predicted initial status from --dry-run preview (e.g. 'ready' or 'todo'), "
+                  "checked atomically inside write_txn (required for live --admission queue)."),
         _json_flag(help="Emit JSON output"),
     ], help="Create a new task"),
     _cmd("swarm", [
